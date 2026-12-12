@@ -46,17 +46,28 @@ Differential tests compare the result with the exact big integer reference on 1,
 
 No disagreements.
 
+An independent checker in Python (`verify/check.py`) recomputes 100,000 cases with `fractions.Fraction`, which is exact for every float and shares no code with the Rust side. It mixes arbitrary finite bit patterns, reflection ties, ties nudged by one ulp and the stress family:
+
+```
+cargo run --release --example dump_cases > cases.txt
+python3 verify/check.py cases.txt     # checked 100000 cases, 0 mismatches
+```
+
+The checker was itself tested by flipping one answer in `cases.txt`; it reported 1 mismatch.
+
+Passing tests is strong evidence, not a proof.
+
 ## Speed
 
-On 1,000,000 random points in [-1000, 1000]² (Apple M3, `--release`):
+`cargo run --release --example bench` times 200,000 cases per set, measured separately (Apple M3; single runs, so treat as rough):
 
-| version | time per call |
-|---|---:|
-| naive `f64` | 3.0 ns |
-| `compare_distance` | 8.3 ns |
-| exact only | 206 ns |
+| input set | naive f64 | compare_distance | exact only | exact fallback rate |
+|---|---:|---:|---:|---:|
+| ordinary points in [-1000, 1000]² | 1.6 ns | 11.8 ns | 204.1 ns | 0.00% |
+| near ties (exact tie nudged by one ulp) | 0.8 ns | 198.9 ns | 196.7 ns | 99.41% |
+| extreme magnitudes (up to 2^1000) | 0.8 ns | 968.0 ns | 1097.2 ns | 86.78% |
 
-These are rough single run timings from the example, not a rigorous benchmark.
+On ordinary input the fast path almost always decides, so the cost is about 17 times cheaper than always exact. On genuine near ties it falls back, as it must. On extreme magnitudes most squares overflow `f64`, so it falls back too; that is the main room for improvement (see Limits).
 
 ## Related work
 
@@ -66,6 +77,7 @@ Shewchuk's adaptive predicates (https://www.cs.cmu.edu/~quake/robust.html), the 
 
 * The exact path uses `num-bigint` and is slow; adaptive expansion arithmetic in Shewchuk's style would be faster.
 * The error bound is derived by hand and tested, not machine checked.
+* Inputs whose squared distances overflow `f64` always take the slow exact path. Scaling the inputs by a power of two first would keep many of them on the fast path.
 
 ## License
 
