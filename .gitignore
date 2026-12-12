@@ -1,2 +1,4 @@
 target/
 cases.txt
+
+__pycache__/

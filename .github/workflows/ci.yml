@@ -1,0 +1,32 @@
+name: Verify distance comparisons
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup default stable
+          rustup component add rustfmt clippy
+      - name: Check formatting and lints
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Test the comparison and examples
+        run: |
+          cargo test --locked --release
+          cargo run --locked --release --example experiment
+      - name: Verify against Python fractions
+        run: |
+          python3 -m unittest discover -s verify
+          cargo run --locked --release --example dump_cases > cases.txt
+          python3 verify/check.py cases.txt --expected 100000
