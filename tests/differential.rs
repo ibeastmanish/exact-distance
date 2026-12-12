@@ -17,17 +17,18 @@ fn next_up(x: f64) -> f64 {
 }
 
 fn random_f64(rng: &mut StdRng) -> f64 {
-    // Random sign, mantissa and exponent across the full finite range.
-    let exp: i32 = rng.gen_range(-1074..1000);
-    let m: f64 = rng.gen_range(1.0..2.0);
-    let v = m
-        * 2f64.powi(exp.clamp(-1022, 1023))
-        * if exp < -1022 {
-            2f64.powi(exp + 1022)
-        } else {
-            1.0
-        };
-    if rng.gen_bool(0.5) { v } else { -v }
+    // Generate subnormals explicitly, and include the largest finite binade.
+    let exponent = rng.gen_range(-1074i32..=1023);
+    let fraction = rng.gen_range(0u64..1 << 52);
+    let bits = if exponent < -1022 {
+        // Force the leading 1 to the requested subnormal position.
+        let leading = 1u64 << (exponent + 1074);
+        leading | (fraction & (leading - 1))
+    } else {
+        ((exponent + 1023) as u64) << 52 | fraction
+    };
+    let value = f64::from_bits(bits);
+    if rng.gen_bool(0.5) { value } else { -value }
 }
 
 fn check(p: Point, a: Point, b: Point) {

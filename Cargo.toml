@@ -3,6 +3,8 @@ name = "exact_distance"
 version = "0.1.0"
 edition = "2024"
 description = "Exact comparison of planar distances for f64 points"
+repository = "https://github.com/ibeastmanish/exact-distance"
+readme = "README.md"
 license = "MIT OR Apache-2.0"
 
 [dependencies]

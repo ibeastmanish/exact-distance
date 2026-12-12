@@ -8,11 +8,23 @@
 //! The function first evaluates the difference of squared distances in `f64`
 //! together with a forward error bound. If the computed value is larger than
 //! the bound, its sign is guaranteed correct and is returned. Otherwise the
-//! inputs are converted to exact integers (every finite `f64` is an integer
-//! times a power of two) and the comparison is done with big integers.
+//! comparison uses exact integers, first trying a bounded `i128` calculation
+//! and then arbitrary precision if needed.
+//!
+//! ```
+//! use exact_distance::{Point, compare_distance};
+//! use std::cmp::Ordering;
+//!
+//! let p = Point::new(0.0, 0.0);
+//! let k = 268_435_459.0;
+//! let a = Point::new(5.0 * k, 1.0);
+//! let b = Point::new(3.0 * k, 4.0 * k);
+//! // The squared distances differ by exactly one.
+//! assert_eq!(compare_distance(p, a, b), Some(Ordering::Greater));
+//! ```
 
 use num_bigint::BigInt;
-use num_traits::{Signed, Zero};
+use num_traits::Zero;
 use std::cmp::Ordering;
 
 /// A point in the plane.
@@ -35,20 +47,20 @@ impl Point {
 /// Unit roundoff for f64 (half a unit in the last place of 1.0).
 const U: f64 = f64::EPSILON / 2.0;
 
-/// Relative error coefficient for the fast filter. The analysis in
-/// `fast_sign` shows the error is below `(5u + 30u^2)(A' + B')`; 8u leaves a
-/// margin.
+/// Conservative relative allowance for the filter (see docs/numerics.md).
 const REL_BOUND: f64 = 8.0 * U;
 
 /// Absolute slack covering underflow in the four products (each loses at most
 /// half of the smallest subnormal) and in the additions.
-const ABS_BOUND: f64 = 64.0 * 4.9406564584124654e-324; // 64 * 2^-1074
+const ABS_BOUND: f64 = f64::from_bits(64); // 64 * 2^-1074
 
 /// How the answer was obtained. Useful for measuring how often the exact path
 /// is needed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Path {
+    /// The error filter decided, possibly after exact power-of-two scaling.
     Fast,
+    /// Integer arithmetic decided, using either i128 or BigInt.
     Exact,
 }
 
@@ -70,31 +82,50 @@ pub fn compare_distance_with_path(p: Point, a: Point, b: Point) -> Option<(Order
     if let Some(o) = fast_sign(p, a, b) {
         return Some((o, Path::Fast));
     }
-    Some((exact_compare(p, a, b), Path::Exact))
+    let order = compact_compare(p, a, b).unwrap_or_else(|| exact_compare(p, a, b));
+    Some((order, Path::Exact))
 }
 
-/// Floating point evaluation of |a - p|^2 - |b - p|^2 with an error filter.
-///
-/// Error analysis (u = unit roundoff; each operation has relative error at
-/// most u when no overflow or underflow occurs):
-///   dx = fl(ax - px) = (ax - px)(1 + d1), so fl(dx * dx) = (ax - px)^2 (1+d1)^2 (1+d2).
-///   A' = fl(dx^2 + dy^2) satisfies |A' - A| <= ((1+u)^4 - 1) A <= (4u + 7u^2) A,
-///   and likewise for B'. With det' = fl(A' - B'):
-///   |det' - (A - B)| <= (4u + 7u^2)(A + B) + u |A' - B'|
-///                    <= (5u + 30u^2)(A' + B')   for u = 2^-53.
-/// So if |det'| > 8u (A' + B') + abs_slack, the sign of det' is the true sign.
+fn squared_distances(p: Point, a: Point, b: Point) -> (f64, f64) {
+    let dx = a.x - p.x;
+    let dy = a.y - p.y;
+    let ex = b.x - p.x;
+    let ey = b.y - p.y;
+    (dx * dx + dy * dy, ex * ex + ey * ey)
+}
+
+// Retry extreme cases once. Scaling all six inputs by the same power of
+// two preserves order. Round-trip each coordinate to catch overflow and
+// lost bits, including a subnormal result rounded up to MIN_POSITIVE.
+fn rescaled(p: Point, a: Point, b: Point, overflow: bool) -> Option<(f64, f64)> {
+    // 2^-564 maps MAX below 2^460. In the other direction, 2^564
+    // maps the smallest subnormal to 2^-510, whose square is normal.
+    let exponent = if overflow { 1023 - 564 } else { 1023 + 564 };
+    let factor = f64::from_bits(exponent << 52);
+    let inverse = factor.recip();
+    let scale = |v: f64| {
+        let scaled = v * factor;
+        (scaled * inverse == v).then_some(scaled)
+    };
+    let point = |q: Point| Some(Point::new(scale(q.x)?, scale(q.y)?));
+    Some(squared_distances(point(p)?, point(a)?, point(b)?))
+}
+
+// The rounded coordinate difference occurs twice in each square. Together
+// with rounding the product and sum this gives four factors (1 + delta),
+// |delta| <= u. Including the final subtraction costs about 5u in total.
+// See docs/numerics.md for the bound, including subnormal terms.
 fn fast_sign(p: Point, a: Point, b: Point) -> Option<Ordering> {
-    let adx = a.x - p.x;
-    let ady = a.y - p.y;
-    let bdx = b.x - p.x;
-    let bdy = b.y - p.y;
-    let da = adx * adx + ady * ady;
-    let db = bdx * bdx + bdy * bdy;
-    let det = da - db;
-    let sum = da + db;
-    if !sum.is_finite() {
-        return None; // overflow somewhere: let the exact path decide
+    let (mut da, mut db) = squared_distances(p, a, b);
+    let mut sum = da + db;
+    if !sum.is_finite() || sum < f64::MIN_POSITIVE {
+        (da, db) = rescaled(p, a, b, !sum.is_finite())?;
+        sum = da + db;
+        if !sum.is_finite() {
+            return None;
+        }
     }
+    let det = da - db;
     let bound = REL_BOUND * sum + ABS_BOUND;
     if det > bound {
         Some(Ordering::Greater)
@@ -118,6 +149,37 @@ fn decompose(x: f64) -> (i64, i32) {
     }
 }
 
+// Express each input as an odd integer times a power of two. Removing
+// trailing zeros lets ordinary integer coordinates share a small grid.
+fn compact_compare(p: Point, a: Point, b: Point) -> Option<Ordering> {
+    let coords = [p.x, p.y, a.x, a.y, b.x, b.y].map(|v| {
+        let (m, e) = decompose(v);
+        if m == 0 {
+            return (0, i32::MAX);
+        }
+        let zeros = m.trailing_zeros();
+        (m >> zeros, e + zeros as i32)
+    });
+    let emin = coords.iter().map(|&(_, e)| e).min()?;
+    let mut grid = [0i128; 6];
+    for (out, (m, e)) in grid.iter_mut().zip(coords) {
+        if m == 0 {
+            continue;
+        }
+        let shift = (e - emin) as u32;
+        // |coord| < 2^62 implies |delta| < 2^63, hence the sum of
+        // two squared differences is strictly less than 2^127.
+        let bits = u64::BITS - m.unsigned_abs().leading_zeros();
+        if bits + shift > 62 {
+            return None;
+        }
+        *out = i128::from(m) << shift;
+    }
+    let [px, py, ax, ay, bx, by] = grid;
+    let sq = |v: i128| v * v;
+    Some((sq(ax - px) + sq(ay - py)).cmp(&(sq(bx - px) + sq(by - py))))
+}
+
 /// Exact comparison using big integers.
 fn exact_compare(p: Point, a: Point, b: Point) -> Ordering {
     let coords = [p.x, p.y, a.x, a.y, b.x, b.y].map(decompose);
@@ -138,17 +200,10 @@ fn exact_compare(p: Point, a: Point, b: Point) -> Ordering {
     let sq = |v: BigInt| &v * &v;
     let da = sq(&ax - &px) + sq(&ay - &py);
     let db = sq(&bx - &px) + sq(&by - &py);
-    let det = da - db;
-    if det.is_zero() {
-        Ordering::Equal
-    } else if det.is_positive() {
-        Ordering::Greater
-    } else {
-        Ordering::Less
-    }
+    da.cmp(&db)
 }
 
-/// Exact reference with no fast path, used by tests and benchmarks.
+/// BigInt reference that bypasses both optimizations, used by tests and benchmarks.
 #[doc(hidden)]
 pub fn compare_distance_exact(p: Point, a: Point, b: Point) -> Option<Ordering> {
     if !(p.is_finite() && a.is_finite() && b.is_finite()) {
@@ -170,6 +225,36 @@ mod tests {
     use super::*;
 
     const O: Point = Point::new(0.0, 0.0);
+
+    #[test]
+    fn rounded_scaling_must_retry_with_original_inputs() {
+        // Just below 2^-458. Multiplying by 2^-564 rounds up to
+        // MIN_POSITIVE, so testing is_normal() alone would miss it.
+        let x = f64::from_bits(2f64.powi(-458).to_bits() - 1);
+        assert_eq!(x * 2f64.powi(-564), f64::MIN_POSITIVE);
+        assert_eq!(rescaled(O, Point::new(x, 0.0), O, true), None);
+    }
+
+    #[test]
+    fn compact_grid_limits() {
+        // 1 keeps the grid spacing at one. Both squared differences
+        // approach 2^126 on the same side of the comparison.
+        let edge = 2f64.powi(62);
+        let inside = f64::from_bits(edge.to_bits() - 1);
+        let p = Point::new(-inside, -inside);
+        let a = Point::new(inside, inside);
+        let b = Point::new(1.0, 0.0);
+        assert_eq!(compact_compare(p, a, b), Some(Ordering::Greater));
+        assert_eq!(compact_compare(O, O, O), Some(Ordering::Equal));
+        for v in [edge, -edge, f64::MAX] {
+            assert_eq!(compact_compare(p, Point::new(v, inside), b), None);
+        }
+        let tiny = f64::from_bits(1);
+        let a = Point::new(edge, tiny);
+        let b = Point::new(edge, 0.0);
+        assert_eq!(compact_compare(O, a, b), None);
+        assert_eq!(compare_distance(O, a, b), Some(Ordering::Greater));
+    }
 
     #[test]
     fn simple_cases() {
