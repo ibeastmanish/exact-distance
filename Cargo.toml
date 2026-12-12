@@ -1,0 +1,13 @@
+[package]
+name = "exact_distance"
+version = "0.1.0"
+edition = "2024"
+description = "Exact comparison of planar distances for f64 points"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+num-bigint = "0.4"
+num-traits = "0.2"
+
+[dev-dependencies]
+rand = "0.8"
